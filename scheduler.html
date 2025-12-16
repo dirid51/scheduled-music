@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Weekly Audio Scheduler</title>
+    <style>
+        :root { --primary: #2563eb; --bg: #f8fafc; --text: #1e293b; }
+        body { font-family: sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; background: var(--bg); color: var(--text); }
+        
+        /* Layout */
+        .controls, .status-bar { background: white; padding: 1.5rem; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin-bottom: 1.5rem; }
+        .input-row { display: flex; gap: 15px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 1rem; }
+        .input-group label { display: block; font-size: 0.875rem; margin-bottom: 0.25rem; font-weight: bold; }
+        
+        /* Inputs */
+        input[type="time"], input[type="file"] { padding: 0.5rem; border: 1px solid #ccc; border-radius: 4px; }
+        button { cursor: pointer; background: var(--primary); color: white; border: none; padding: 0.6rem 1.2rem; border-radius: 4px; font-weight: bold; transition: opacity 0.2s; }
+        button:hover { opacity: 0.9; }
+        button.delete { background: #ef4444; padding: 0.4rem 0.8rem; font-size: 0.8rem; }
+        button#stopBtn { background: #ef4444; display: none; }
+        
+        /* Day Selection */
+        .day-selector { display: flex; gap: 10px; margin-top: 5px; }
+        .day-checkbox { display: flex; flex-direction: column; align-items: center; cursor: pointer; }
+        .day-checkbox input { margin-bottom: 4px; }
+        .day-checkbox span { font-size: 0.8rem; font-weight: bold; }
+
+        /* Schedule List */
+        ul { list-style: none; padding: 0; }
+        li { background: white; padding: 1rem; margin-bottom: 0.5rem; border-radius: 6px; display: flex; justify-content: space-between; align-items: center; border-left: 4px solid transparent; box-shadow: 0 1px 2px rgba(0,0,0,0.05); }
+        li.active { border-left-color: #22c55e; background-color: #f0fdf4; }
+        .item-info { display: flex; flex-direction: column; }
+        .item-days { font-size: 0.75rem; color: #64748b; text-transform: uppercase; margin-top: 4px; font-weight: bold; letter-spacing: 0.5px; }
+        
+        /* Utility */
+        .loading-msg { color: #666; font-style: italic; }
+        .now-playing { font-weight: bold; color: var(--primary); margin-top: 0.5rem; }
+    </style>
+</head>
+<body>
+
+    <h1>📅 Weekly Audio Scheduler</h1>
+
+    <div class="status-bar">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <div>
+                <div>Current Time: <span id="clock">--:--:--</span> <span id="dayDisplay" style="color:#666; font-size:0.9em;"></span></div>
+                <div id="nowPlayingText" class="now-playing">Status: Stopped</div>
+            </div>
+            <div>
+                <button id="playBtn">▶ Start Schedule</button>
+                <button id="stopBtn">⏹ Stop</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="controls">
+        <h3>Add to Schedule</h3>
+        <div class="input-row">
+            <div class="input-group">
+                <label>Time (24h)</label>
+                <input type="time" id="timeInput" required>
+            </div>
+            <div class="input-group">
+                <label>Audio File</label>
+                <input type="file" id="fileInput" accept="audio/*">
+            </div>
+        </div>
+        
+        <div class="input-group">
+            <label>Active Days</label>
+            <div class="day-selector">
+                <label class="day-checkbox"><input type="checkbox" value="0" checked><span>Sun</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="1" checked><span>Mon</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="2" checked><span>Tue</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="3" checked><span>Wed</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="4" checked><span>Thu</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="5" checked><span>Fri</span></label>
+                <label class="day-checkbox"><input type="checkbox" value="6" checked><span>Sat</span></label>
+            </div>
+        </div>
+        <br>
+        <button id="addBtn">Add to Weekly Schedule</button>
+    </div>
+
+    <h3>Scheduled List</h3>
+    <ul id="scheduleList">
+        <li class="loading-msg">Loading saved schedule...</li>
+    </ul>
+
+    <script>
+        // --- DATA & STATE ---
+        let schedule = [];
+        let isRunning = false;
+        let currentPlayingItem = null;
+        let db = null; 
+
+        // Audio Players (Deck A / Deck B)
+        const playerA = new Audio();
+        const playerB = new Audio();
+        playerA.loop = true; 
+        playerB.loop = true;
+        let activePlayer = playerA; 
+
+        // --- DOM ELEMENTS ---
+        const timeInput = document.getElementById('timeInput');
+        const fileInput = document.getElementById('fileInput');
+        const addBtn = document.getElementById('addBtn');
+        const scheduleList = document.getElementById('scheduleList');
+        const playBtn = document.getElementById('playBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const clockEl = document.getElementById('clock');
+        const dayDisplayEl = document.getElementById('dayDisplay');
+        const statusText = document.getElementById('nowPlayingText');
+
+        // Helpers for Day Names
+        const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+        const shortDayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+        // --- INDEXED DB SETUP ---
+        // Note: Renamed DB to avoid conflicts with previous version
+        const request = indexedDB.open("AudioSchedulerDB_Weekly", 1);
+
+        request.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains("schedule")) {
+                db.createObjectStore("schedule", { keyPath: "id" });
+            }
+        };
+
+        request.onsuccess = (e) => {
+            db = e.target.result;
+            loadScheduleFromDB(); 
+        };
+
+        request.onerror = (e) => console.error("DB Error:", e);
+
+        function saveToDB(item) {
+            const tx = db.transaction("schedule", "readwrite");
+            tx.objectStore("schedule").add(item);
+        }
+
+        function deleteFromDB(id) {
+            const tx = db.transaction("schedule", "readwrite");
+            tx.objectStore("schedule").delete(id);
+        }
+
+        function loadScheduleFromDB() {
+            const tx = db.transaction("schedule", "readonly");
+            const store = tx.objectStore("schedule");
+            const req = store.getAll();
+
+            req.onsuccess = () => {
+                const data = req.result;
+                // Re-create Blob URLs
+                schedule = data.map(item => ({
+                    ...item,
+                    url: URL.createObjectURL(item.fileBlob)
+                }));
+                renderList();
+            };
+        }
+
+        // --- CORE LOGIC ---
+
+        // 1. Clock Update
+        setInterval(() => {
+            const now = new Date();
+            clockEl.textContent = now.toLocaleTimeString('en-US', { hour12: false });
+            dayDisplayEl.textContent = dayNames[now.getDay()];
+            
+            if (isRunning) checkSchedule(now);
+        }, 1000);
+
+        // 2. Add Item
+        addBtn.addEventListener('click', () => {
+            const time = timeInput.value;
+            const file = fileInput.files[0];
+            
+            // Get checked days
+            const checkboxes = document.querySelectorAll('.day-selector input[type="checkbox"]:checked');
+            const selectedDays = Array.from(checkboxes).map(cb => parseInt(cb.value));
+
+            if (!time || !file) return alert("Please select a time and a file.");
+            if (selectedDays.length === 0) return alert("Please select at least one day.");
+
+            const newItem = {
+                id: Date.now(),
+                time: time,
+                fileName: file.name,
+                days: selectedDays, // Array of integers [0, 1, 4...]
+                fileBlob: file
+            };
+
+            saveToDB(newItem);
+
+            // Update local state
+            schedule.push({
+                ...newItem,
+                url: URL.createObjectURL(file)
+            });
+            
+            renderList();
+            
+            // Reset inputs (keep days checked as they likely want to add more for same days)
+            timeInput.value = '';
+            fileInput.value = '';
+        });
+
+        // 3. Render List
+        function renderList() {
+            scheduleList.innerHTML = '';
+            // Sort by Time only for visual list (logic handles days separately)
+            schedule.sort((a, b) => a.time.localeCompare(b.time));
+
+            if (schedule.length === 0) {
+                scheduleList.innerHTML = '<li style="color:#666; text-align:center; display:block;">No audio scheduled yet.</li>';
+                return;
+            }
+
+            schedule.forEach(item => {
+                const li = document.createElement('li');
+                if (currentPlayingItem && currentPlayingItem.id === item.id && isRunning) {
+                    li.classList.add('active');
+                }
+
+                // Format Days String
+                const dayString = item.days.length === 7 ? "Every Day" : 
+                                  item.days.map(d => shortDayNames[d]).join(", ");
+                
+                li.innerHTML = `
+                    <div class="item-info">
+                        <span><strong>${item.time}</strong> - ${item.fileName}</span>
+                        <span class="item-days">${dayString}</span>
+                    </div>
+                    <button class="delete" onclick="removeItem(${item.id})">Remove</button>
+                `;
+                scheduleList.appendChild(li);
+            });
+        }
+
+        window.removeItem = (id) => {
+            deleteFromDB(id);
+            schedule = schedule.filter(item => item.id !== id);
+            renderList();
+        };
+
+        // 4. Start / Stop
+        playBtn.addEventListener('click', () => {
+            if (schedule.length === 0) return alert("Schedule is empty.");
+            isRunning = true;
+            playBtn.style.display = 'none';
+            stopBtn.style.display = 'inline-block';
+            statusText.textContent = "Starting...";
+            checkSchedule(new Date());
+        });
+
+        stopBtn.addEventListener('click', () => {
+            isRunning = false;
+            playBtn.style.display = 'inline-block';
+            stopBtn.style.display = 'none';
+            statusText.textContent = "Status: Stopped";
+            fadeOut(activePlayer);
+            currentPlayingItem = null;
+            renderList();
+        });
+
+        // 5. THE WEEKLY SCHEDULER BRAIN
+        function checkSchedule(nowDate) {
+            if (schedule.length === 0) return;
+
+            // Calculate current "Minute of the Week" (0 to 10079)
+            // Sunday 00:00 = 0. Saturday 23:59 = 10079.
+            const currentDayIndex = nowDate.getDay();
+            const currentHours = nowDate.getHours();
+            const currentMinutes = nowDate.getMinutes();
+            const currentWeeklyMinute = (currentDayIndex * 1440) + (currentHours * 60) + currentMinutes;
+
+            // Flatten the schedule into "Play Events"
+            // If a song is scheduled for Mon, Wed at 10:00, it becomes 2 events in this list.
+            let allEvents = [];
+            
+            schedule.forEach(item => {
+                const [h, m] = item.time.split(':').map(Number);
+                const timeInMinutes = (h * 60) + m;
+
+                item.days.forEach(dayIndex => {
+                    allEvents.push({
+                        ...item, // Copy item details
+                        weeklyMinute: (dayIndex * 1440) + timeInMinutes
+                    });
+                });
+            });
+
+            // Sort events by their position in the week
+            allEvents.sort((a, b) => a.weeklyMinute - b.weeklyMinute);
+
+            // Find the event that should be playing right now
+            // Logic: The event with the highest weeklyMinute that is <= currentWeeklyMinute
+            let eventToPlay = null;
+            
+            const passedEvents = allEvents.filter(e => e.weeklyMinute <= currentWeeklyMinute);
+
+            if (passedEvents.length > 0) {
+                // We found a previous event earlier this week
+                eventToPlay = passedEvents[passedEvents.length - 1];
+            } else {
+                // WRAP AROUND: If no events passed this week (e.g. it's Sunday 1 AM and first schedule is Sun 9 AM),
+                // we play the very last event of the week (Saturday night).
+                eventToPlay = allEvents[allEvents.length - 1];
+            }
+
+            // Trigger Switch if needed
+            if (!currentPlayingItem || eventToPlay.id !== currentPlayingItem.id) {
+                crossfadeTo(eventToPlay);
+            }
+        }
+
+        // 6. Audio Logic (Same as before)
+        function crossfadeTo(newItem) {
+            console.log(`Switching to: ${newItem.fileName} (Day: ${shortDayNames[newItem.days[0]]}...)`);
+            currentPlayingItem = newItem;
+            statusText.textContent = `Playing: ${newItem.fileName}`;
+            renderList();
+
+            const nextPlayer = (activePlayer === playerA) ? playerB : playerA;
+            const fadingPlayer = activePlayer;
+
+            nextPlayer.src = newItem.url;
+            nextPlayer.volume = 0; 
+            nextPlayer.play().then(() => {
+                performFade(fadingPlayer, nextPlayer);
+                activePlayer = nextPlayer;
+            }).catch(e => console.error("Playback error:", e));
+        }
+
+        function performFade(trackOut, trackIn) {
+            let vol = 0;
+            const fadeDuration = 2000; 
+            const stepTime = 50; 
+            const step = 1 / (fadeDuration / stepTime);
+
+            const fadeInterval = setInterval(() => {
+                vol += step;
+                if (vol >= 1) {
+                    trackIn.volume = 1;
+                    trackOut.volume = 0;
+                    trackOut.pause();
+                    clearInterval(fadeInterval);
+                } else {
+                    trackIn.volume = vol;
+                    trackOut.volume = Math.max(0, 1 - vol);
+                }
+            }, stepTime);
+        }
+
+        function fadeOut(player) {
+            if (player.paused) return;
+            let vol = player.volume;
+            const fadeInterval = setInterval(() => {
+                vol -= 0.05;
+                if (vol <= 0) {
+                    player.volume = 0;
+                    player.pause();
+                    clearInterval(fadeInterval);
+                } else {
+                    player.volume = vol;
+                }
+            }, 50);
+        }
+    </script>
+</body>
+</html>
